@@ -1,51 +1,77 @@
-import pandas as pd
-import numpy as np
+"""Train the Telco churn model and save it as one scikit-learn Pipeline.
+
+Usage:  python train.py
+Outputs: model.joblib, metrics.json
+"""
+import json
+
 import joblib
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
+import pandas as pd
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report, roc_auc_score
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OrdinalEncoder
 
-# 1. Veriyi Oku
-df = pd.read_csv('telco.csv')
+from features import CATEGORICAL, FEATURES, NUMERIC, TARGET_COLUMN
 
-# 2. Gereksiz sütunları düşür
-drop_cols = [
-    'Customer ID', 'Country', 'State', 'City', 'Zip Code', 'Latitude', 'Longitude',
-    'Quarter', 'Churn Category', 'Churn Reason', 'Customer Status', 'Churn Score'
-]
-df = df.drop(columns=drop_cols)
+SEED = 42
 
-# 3. Eksik değerleri doldur
-df['Offer'] = df['Offer'].fillna('None')
-df['Internet Type'] = df['Internet Type'].fillna('None')
 
-# 4. Target tanımlama
-df['Target'] = df['Churn Label'].apply(lambda x: 1 if str(x).strip().lower() == 'yes' else 0)
-df = df.drop(columns=['Churn Label'])
+def load_data(path: str = "telco.csv"):
+    df = pd.read_csv(path)
+    # "None" is read as missing by pandas, but it is a real category here (no offer / no internet).
+    df["Offer"] = df["Offer"].fillna("None")
+    df["Internet Type"] = df["Internet Type"].fillna("None")
+    X = df[FEATURES]
+    y = (df[TARGET_COLUMN].str.strip().str.lower() == "yes").astype(int)
+    return X, y
 
-# 5. Label Encoding (Encoder'ları saklayarak)
-encoders = {}
-cat_cols = df.select_dtypes(include=['object']).columns
-for col in cat_cols:
-    le = LabelEncoder()
-    df[col] = le.fit_transform(df[col].astype(str))
-    encoders[col] = le
 
-# 6. X ve y ayırımı
-X = df.drop(columns=['Target'])
-y = df['Target']
+def build_pipeline(**rf_params) -> Pipeline:
+    """Encoding lives inside the pipeline, so training and serving use exactly the same steps."""
+    preprocessor = ColumnTransformer([
+        ("num", "passthrough", NUMERIC),
+        ("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1), CATEGORICAL),
+    ])
+    params = dict(n_estimators=300, min_samples_leaf=2, class_weight="balanced",
+                  random_state=SEED, n_jobs=-1)
+    params.update(rf_params)
+    return Pipeline([("preprocessor", preprocessor), ("classifier", RandomForestClassifier(**params))])
 
-# 7. Train / Test Ayrımı
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
 
-# 8. Model Eğitimi
-model = RandomForestClassifier(n_estimators=100, random_state=42)
-model.fit(X_train, y_train)
+def main() -> None:
+    X, y = load_data()
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=SEED, stratify=y)
 
-# 9. Modeli ve Encoders'ı Diske Kaydet
-joblib.dump(model, 'model.pkl')
-joblib.dump(encoders, 'encoders.pkl')
-joblib.dump(X.columns.tolist(), 'feature_names.pkl')
+    cv_auc = cross_val_score(
+        build_pipeline(), X_train, y_train,
+        cv=StratifiedKFold(5, shuffle=True, random_state=SEED), scoring="roc_auc").mean()
 
-print("Model ve dönüştürücüler başarıyla kaydedildi: model.pkl, encoders.pkl")
+    model = build_pipeline().fit(X_train, y_train)
+    proba = model.predict_proba(X_test)[:, 1]
+    pred = (proba >= 0.5).astype(int)
+
+    metrics = {
+        "dataset": "IBM Telco Customer Churn (7,043 customers)",
+        "n_train": int(len(X_train)),
+        "n_test": int(len(X_test)),
+        "cv_roc_auc": round(float(cv_auc), 4),
+        "test_roc_auc": round(roc_auc_score(y_test, proba), 4),
+        "test_accuracy": round(accuracy_score(y_test, pred), 4),
+        "test_precision_churn": round(precision_score(y_test, pred), 4),
+        "test_recall_churn": round(recall_score(y_test, pred), 4),
+        "test_f1_churn": round(f1_score(y_test, pred), 4),
+    }
+    print(json.dumps(metrics, indent=2))
+
+    joblib.dump(model, "model.joblib", compress=3)
+    with open("metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2)
+    print("Saved model.joblib and metrics.json")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,47 +1,103 @@
-from fastapi import FastAPI
-from pydantic import BaseModel
+import os
+from contextlib import asynccontextmanager
+from typing import Literal
+
 import joblib
 import pandas as pd
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
-# FastAPI örneği
-app = FastAPI(title="Telco Churn Prediction API")
+from features import FEATURES
 
-# Kaydedilmiş modelleri yükle
-model = joblib.load('model.pkl')
-encoders = joblib.load('encoders.pkl')
-feature_names = joblib.load('feature_names.pkl')
+MODEL_PATH = os.getenv("MODEL_PATH", "model.joblib")
 
-@app.get("/")
-def home():
-    return {"message": "Telco Churn Prediction API Çalışıyor!"}
+# api_field_name -> training column name, e.g. "tenure_in_months" -> "Tenure in Months"
+COLUMN_NAMES = {c.lower().replace(" ", "_"): c for c in FEATURES}
 
-@app.post("/predict")
-def predict(data: dict):
-    # Gelen JSON verisini DataFrame'e çevir
-    df_input = pd.DataFrame([data])
-    
-    # Eksik metin alanlarını doldur
-    if 'Offer' in df_input.columns:
-        df_input['Offer'] = df_input['Offer'].fillna('None')
-    if 'Internet Type' in df_input.columns:
-        df_input['Internet Type'] = df_input['Internet Type'].fillna('None')
+YesNo = Literal["Yes", "No"]
 
-    # Label Encoding uygula
-    for col, le in encoders.items():
-        if col in df_input.columns:
-            df_input[col] = df_input[col].astype(str).map(
-                lambda s: le.transform([s])[0] if s in le.classes_ else 0
-            )
 
-    # Kolon sırasını model ile aynı yap
-    df_input = df_input.reindex(columns=feature_names, fill_value=0)
+class CustomerFeatures(BaseModel):
+    """Input schema. Invalid values or ranges are rejected with HTTP 422."""
 
-    # Tahmin yap
-    prediction = model.predict(df_input)[0]
-    probability = model.predict_proba(df_input)[0][1]
+    age: int = Field(ge=18, le=100)
+    number_of_dependents: int = Field(ge=0, le=20)
+    number_of_referrals: int = Field(ge=0, le=50)
+    tenure_in_months: int = Field(ge=1, le=120)
+    avg_monthly_gb_download: float = Field(ge=0, le=500)
+    avg_monthly_long_distance_charges: float = Field(ge=0, le=500)
+    monthly_charge: float = Field(gt=0, le=1000)
+    total_charges: float = Field(ge=0)
+    married: YesNo
+    offer: Literal["None", "Offer A", "Offer B", "Offer C", "Offer D", "Offer E"]
+    phone_service: YesNo
+    multiple_lines: YesNo
+    internet_type: Literal["None", "DSL", "Cable", "Fiber Optic"]
+    online_security: YesNo
+    online_backup: YesNo
+    device_protection_plan: YesNo
+    premium_tech_support: YesNo
+    streaming_tv: YesNo
+    streaming_movies: YesNo
+    streaming_music: YesNo
+    unlimited_data: YesNo
+    contract: Literal["Month-to-Month", "One Year", "Two Year"]
+    paperless_billing: YesNo
+    payment_method: Literal["Bank Withdrawal", "Credit Card", "Mailed Check"]
 
-    return {
-        "churn_prediction": int(prediction),
-        "churn_probability": round(float(probability), 4),
-        "status": "Müşteri Ayrılabilir (Churn)" if prediction == 1 else "Müşteri Kalıcı"
+    model_config = {
+        "json_schema_extra": {
+            "examples": [{
+                "age": 45, "number_of_dependents": 0, "number_of_referrals": 1,
+                "tenure_in_months": 5, "avg_monthly_gb_download": 20,
+                "avg_monthly_long_distance_charges": 12.5, "monthly_charge": 85.5,
+                "total_charges": 420.0, "married": "No", "offer": "None",
+                "phone_service": "Yes", "multiple_lines": "No", "internet_type": "Fiber Optic",
+                "online_security": "No", "online_backup": "No", "device_protection_plan": "No",
+                "premium_tech_support": "No", "streaming_tv": "Yes", "streaming_movies": "Yes",
+                "streaming_music": "No", "unlimited_data": "Yes", "contract": "Month-to-Month",
+                "paperless_billing": "Yes", "payment_method": "Bank Withdrawal",
+            }]
+        }
     }
+
+    def to_frame(self) -> pd.DataFrame:
+        """Convert the API fields to the column names the model was trained on."""
+        row = {COLUMN_NAMES[name]: value for name, value in self.model_dump().items()}
+        return pd.DataFrame([row])
+
+
+class PredictionResponse(BaseModel):
+    churn_prediction: int = Field(description="1 = likely to churn, 0 = likely to stay")
+    churn_probability: float
+    risk_level: Literal["low", "medium", "high"]
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    path = os.getenv("MODEL_PATH", MODEL_PATH)
+    app.state.model = joblib.load(path) if os.path.exists(path) else None
+    yield
+
+
+app = FastAPI(title="Telco Churn Prediction API", version="1.0.0", lifespan=lifespan)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model_loaded": app.state.model is not None}
+
+
+@app.post("/predict", response_model=PredictionResponse)
+def predict(customer: CustomerFeatures):
+    model = app.state.model
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded. Run `python train.py` first.")
+
+    probability = float(model.predict_proba(customer.to_frame())[0][1])
+    risk = "high" if probability >= 0.66 else "medium" if probability >= 0.33 else "low"
+    return PredictionResponse(
+        churn_prediction=int(probability >= 0.5),
+        churn_probability=round(probability, 4),
+        risk_level=risk,
+    )

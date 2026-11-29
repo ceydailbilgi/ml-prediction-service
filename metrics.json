@@ -1,0 +1,11 @@
+{
+  "dataset": "IBM Telco Customer Churn (7,043 customers)",
+  "n_train": 5634,
+  "n_test": 1409,
+  "cv_roc_auc": 0.8983,
+  "test_roc_auc": 0.901,
+  "test_accuracy": 0.8325,
+  "test_precision_churn": 0.654,
+  "test_recall_churn": 0.7834,
+  "test_f1_churn": 0.7129
+}
